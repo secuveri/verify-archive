@@ -1,0 +1,34 @@
+{
+  "name": "@secuveri/verify-archive",
+  "version": "1.0.0",
+  "description": "Offline verifier for secuveri verification archives and video identification exports: checks the signed manifest, every file's SHA-256 and the signed result and FINMA record. No dependencies.",
+  "private": false,
+  "license": "LicenseRef-PolyForm-Shield-1.0.0",
+  "author": "secuveri GmbH (https://secuveri.com)",
+  "homepage": "https://secuveri.com",
+  "type": "module",
+  "main": "./verify-archive.mjs",
+  "exports": {
+    ".": "./verify-archive.mjs"
+  },
+  "bin": {
+    "secuveri-verify-archive": "./verify-archive.mjs"
+  },
+  "files": [
+    "verify-archive.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "secuveri",
+    "archive",
+    "jws",
+    "es256",
+    "jwks",
+    "finma",
+    "audit"
+  ]
+}
