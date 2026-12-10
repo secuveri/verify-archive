@@ -5,8 +5,10 @@
  *   node verify-archive.mjs archive.zip [--jwks file-or-url] [--json]
  *
  * Checks the ZIP, the manifest signature, the hash of every file, and the
- * signed result and FINMA record. Exits 0 if everything checks out, 1 if
- * something doesn't, 2 on bad arguments. Format: docs/archive-format.md.
+ * signed result and FINMA record. Also checks a signed AML screening export
+ * (the JSON file from the dashboard's AML search). Exits 0 if everything
+ * checks out, 1 if something doesn't, 2 on bad arguments. Format:
+ * docs/archive-format.md.
  *
  * Required Notice: Copyright secuveri GmbH (https://secuveri.com)
  * PolyForm Shield 1.0.0, see LICENSE.
@@ -23,6 +25,8 @@ export const PUBLISHED_JWKS_URL = "https://api-verify.secuveri.com/.well-known/j
 
 const MANIFEST_TYP = "secuveri-webhook+jws";
 const RESULT_TYP = "secuveri-result+jwt";
+const SCREENING_FORMAT = "secuveri-aml-screening-export";
+const SCREENING_TYP = "secuveri-aml-screening+jwt";
 // not listed in the manifest (they sign it)
 const MANIFEST_FILES = new Set(["manifest.json", "manifest.jws"]);
 
@@ -502,9 +506,119 @@ export function verifyArchive(zipBytes, { trusted = null, trustedSource = null }
   return report({ kind, manifest, keySource, signedAt });
 }
 
+// A signed AML screening export: one JSON file { format, content_sha256, screening, signature, jwks }.
+// The JWS must sign exactly the screening beside it, for its organization.
+export function isScreeningExport(bytes) {
+  if (bytes[0] === 0x50 && bytes[1] === 0x4b) return false;
+  try {
+    return JSON.parse(utf8(bytes))?.format === SCREENING_FORMAT;
+  } catch {
+    return false;
+  }
+}
+
+export function verifyScreeningExport(bytes, { trusted = null, trustedSource = null } = {}) {
+  const checks = [];
+  const add = (id, status, summary, details = []) => checks.push({ id, status, summary, details });
+  let file = null;
+  try {
+    file = JSON.parse(utf8(bytes));
+  } catch {}
+  const screening = file?.screening ?? null;
+  const done = (extra = {}) => ({
+    ok: !checks.some((check) => check.status === "fail"),
+    checks,
+    kind: "AML screening export",
+    manifest: null,
+    screening: screening
+      ? {
+          id: screening.screening_id ?? null,
+          organization_id: screening.organization?.id ?? null,
+          state: screening.state ?? null,
+          screened_at: screening.screened_at ?? null,
+          exported_at: file.exported_at ?? null,
+          content_sha256: file.content_sha256 ?? null,
+        }
+      : null,
+    ...extra,
+  });
+  if (!file || file.format !== SCREENING_FORMAT || file.version !== 1 || !screening || typeof screening !== "object") {
+    add("format", "fail", "not a version 1 secuveri AML screening export");
+    return done({ keySource: null });
+  }
+  add("format", "pass", `AML screening export version 1, screening ${screening.screening_id ?? "-"}`);
+
+  const hash = sha256Hex(Buffer.from(canonical(screening)));
+  if (file.content_sha256 !== hash)
+    add("content-hash", "fail", "content_sha256 does not match the screening", [`computed ${hash}`]);
+  else add("content-hash", "pass", `content SHA-256 ${hash} (printed in the PDF report's footer)`);
+
+  let keys = [];
+  let keySource = null;
+  if (trusted) {
+    const parsed = parseJwks(trusted);
+    keys = parsed.keys;
+    keySource = trustedSource ?? "--jwks";
+    const details = [...parsed.problems];
+    for (const key of file.jwks ? parseJwks(file.jwks).keys : []) {
+      const match = keys.find((candidate) => candidate.kid === key.kid);
+      if (!match) details.push(`the export's jwks has key ${key.kid}, which is not in the trusted key set`);
+      else if (match.x !== key.x || match.y !== key.y)
+        details.push(`the export's jwks has a different key under kid ${key.kid}`);
+    }
+    if (!keys.length) add("keys", "fail", `No usable P-256 keys in ${keySource}`, details);
+    else
+      add("keys", details.length ? "warn" : "pass", `${plural(keys.length, "trusted key")} from ${keySource}`, details);
+  } else if (file.jwks) {
+    keySource = "jwks inside the export";
+    const parsed = parseJwks(file.jwks);
+    keys = parsed.keys;
+    if (!keys.length) add("keys", "fail", "No usable P-256 keys in the export's jwks; pass --jwks", parsed.problems);
+    else
+      add(
+        "keys",
+        "warn",
+        `${plural(keys.length, "key")} from the export itself: this proves the file is intact, not that secuveri made it`,
+        ["Anyone who can change the file can also replace its jwks and sign again with their own key."]
+      );
+  } else add("keys", "fail", "The export has no keys; pass --jwks");
+
+  if (!file.signature) add("signature", "fail", "the export is not signed (result signing was off at export)");
+  else if (!keys.length) add("signature", "fail", "the signature cannot be checked without keys");
+  else {
+    const result = verifyJws(file.signature, keys);
+    const header = result.header ?? {};
+    const payload = result.payload ?? {};
+    const details = [
+      `kid ${header.kid ?? "-"}`,
+      `iss ${payload.iss ?? "-"}`,
+      `aud ${payload.aud ?? "-"}`,
+      `iat ${isoFromSeconds(payload.iat) ?? "-"}`,
+    ];
+    if (!result.ok) add("signature", "fail", `signature: ${result.error}`, details);
+    else {
+      const problems = [];
+      if (header.typ !== SCREENING_TYP) problems.push(`typ ${header.typ} is not ${SCREENING_TYP}`);
+      if (canonical(payload.screening) !== canonical(screening))
+        problems.push("the signed screening differs from the screening in the file");
+      if (payload.content_sha256 !== hash) problems.push("the signed content_sha256 does not match the screening");
+      if (payload.aud !== screening.organization?.id)
+        problems.push(`aud ${payload.aud} is not the screening's organization`);
+      if (payload.sub !== screening.screening_id) problems.push(`sub ${payload.sub} is not the screening's id`);
+      add(
+        "signature",
+        problems.length ? "fail" : "pass",
+        problems.length ? "the export does not match its signature" : `valid signature by key ${header.kid}`,
+        [...problems, ...details]
+      );
+    }
+  }
+  return done({ keySource });
+}
+
 const USAGE = `secuveri archive verifier ${VERSION}
 
-Usage: verify-archive <archive.zip> [--jwks <file-or-url>] [--json]
+Usage: verify-archive <archive.zip | aml-screening.json> [--jwks <file-or-url>] [--json]
 
   --jwks <file-or-url>  The keys you trust (a JWKS file you kept, or
                         ${PUBLISHED_JWKS_URL}).
@@ -562,18 +676,32 @@ async function loadJwks(source) {
 
 function printHuman(path, size, result) {
   const m = result.manifest ?? {};
-  const lines = [
-    `secuveri archive verifier ${VERSION}`,
-    "",
-    `Archive:       ${path} (${size} bytes)`,
-    `Kind:          ${result.kind ?? "-"}${m.version ? ` (manifest version ${m.version})` : ""}`,
-    `Verification:  ${m.verification_id ?? "-"}`,
-    `Session:       ${m.session_id ?? "-"}`,
-    `Organization:  ${m.organization_id ?? "-"}`,
-    `Generated at:  ${m.generated_at ?? "-"}`,
-    `Keys from:     ${result.keySource ?? "-"}`,
-    "",
-  ];
+  const s = result.screening;
+  const lines = s
+    ? [
+        `secuveri archive verifier ${VERSION}`,
+        "",
+        `File:          ${path} (${size} bytes)`,
+        `Kind:          ${result.kind}`,
+        `Screening:     ${s.id ?? "-"} (${s.state ?? "-"})`,
+        `Organization:  ${s.organization_id ?? "-"}`,
+        `Screened at:   ${s.screened_at ?? "-"}`,
+        `Exported at:   ${s.exported_at ?? "-"}`,
+        `Keys from:     ${result.keySource ?? "-"}`,
+        "",
+      ]
+    : [
+        `secuveri archive verifier ${VERSION}`,
+        "",
+        `Archive:       ${path} (${size} bytes)`,
+        `Kind:          ${result.kind ?? "-"}${m.version ? ` (manifest version ${m.version})` : ""}`,
+        `Verification:  ${m.verification_id ?? "-"}`,
+        `Session:       ${m.session_id ?? "-"}`,
+        `Organization:  ${m.organization_id ?? "-"}`,
+        `Generated at:  ${m.generated_at ?? "-"}`,
+        `Keys from:     ${result.keySource ?? "-"}`,
+        "",
+      ];
   for (const check of result.checks) {
     lines.push(`${check.status.toUpperCase().padEnd(5)} ${check.id.padEnd(19)} ${check.summary}`);
     for (const detail of check.details) lines.push(`${" ".repeat(26)}${detail}`);
@@ -586,7 +714,7 @@ function printHuman(path, size, result) {
       ? `Result: PASS${warnings ? ` (${warnings} warning${warnings > 1 ? "s" : ""})` : ""}`
       : `Result: FAIL (${failures} failed check${failures > 1 ? "s" : ""})`
   );
-  if (result.keySource === "jwks.json inside the archive") {
+  if (result.keySource === "jwks.json inside the archive" || result.keySource === "jwks inside the export") {
     lines.push(`Keys came from the archive itself. Compare them with ${PUBLISHED_JWKS_URL}`);
     lines.push("or with a copy you kept, and rerun with --jwks to prove the archive came from secuveri.");
   }
@@ -608,7 +736,10 @@ export async function main(argv = process.argv.slice(2)) {
       throw new UsageError(`cannot read ${options.archive}: ${error.code ?? error.message}`);
     }
     const trusted = options.jwks ? await loadJwks(options.jwks) : null;
-    const result = verifyArchive(new Uint8Array(bytes), { trusted, trustedSource: options.jwks });
+    const input = new Uint8Array(bytes);
+    const result = isScreeningExport(input)
+      ? verifyScreeningExport(input, { trusted, trustedSource: options.jwks })
+      : verifyArchive(input, { trusted, trustedSource: options.jwks });
     if (options.json) {
       process.stdout.write(
         `${JSON.stringify({ version: VERSION, archive: options.archive, published_jwks: PUBLISHED_JWKS_URL, ...result }, null, 2)}\n`

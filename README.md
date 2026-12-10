@@ -8,6 +8,9 @@ It works on two kinds of ZIP:
 - the **verification archive** from `GET /v1/verifications/{id}/archive`
 - the **video identification export** from `GET /v1/verifications/{id}/video-export`
 
+It also checks the **signed AML screening export**, the JSON file the
+dashboard's AML search exports (see below).
+
 `verify-archive.mjs` is one plain JavaScript file with **no dependencies**. It
 uses only the built-in `node:crypto`, `node:zlib` and `node:fs` modules, so an
 auditor can read the whole thing in one sitting and run it with Node.js 18 or
@@ -107,6 +110,29 @@ A video identification export has no `jwks.json`, so pass `--jwks`:
 ```sh
 node verify-archive.mjs video-export-VRF-0A1B2C3D.zip --jwks https://api-verify.secuveri.com/.well-known/jwks.json
 ```
+
+## AML screening exports
+
+The dashboard's AML search exports a screening as one JSON file:
+`format` (`secuveri-aml-screening-export`), `version` 1, `exported_at`,
+`exported_by`, `content_sha256`, `screening` (query, lists searched with their
+versions, hits, articles, every decision with reviewer and time, overall
+state), `signature` and `jwks`.
+
+`signature` is a compact ES256 JWS (`typ` `secuveri-aml-screening+jwt`) whose
+payload is `{ iss, aud, sub, iat, exported_by, content_sha256, screening }`.
+Pass the JSON file in place of a ZIP:
+
+```sh
+node verify-archive.mjs aml-screening-anna-muster-2026-12-08.json --jwks secuveri-jwks.json
+```
+
+| Check | Passes when |
+|---|---|
+| `format` | The file is a version 1 screening export. |
+| `content-hash` | `content_sha256` is the SHA-256 of the sorted-key JSON of `screening`. The printed PDF report shows the same value in its footer. |
+| `keys` | As for archives: `--jwks`, or the export's own `jwks` (integrity only). |
+| `signature` | The JWS is valid, signs exactly the `screening` beside it and its hash, `aud` is the screening's organization and `sub` its id. |
 
 ## Licence
 

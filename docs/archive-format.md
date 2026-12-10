@@ -175,6 +175,19 @@ node verify-archive.mjs archive.zip --jwks https://api-verify.secuveri.com/.well
 Exit code 0 means every check passed, 1 means a check failed, and 2 means a
 usage error.
 
+## AML screening export
+
+Not a ZIP: one JSON file from the dashboard's AML search. `screening` is what the reviewer saw (no
+matching breakdowns or evidence weights); `content_sha256` is the SHA-256 (hex)
+of its sorted-key JSON. `signature` is a compact ES256 JWS, `typ`
+`secuveri-aml-screening+jwt`, payload
+`{ iss, aud: organization id, sub: screening id, iat, exported_by, content_sha256, screening }`,
+signed with the same key as the archive. To verify: check the JWS against the
+JWKS, then that its `screening` equals the file's (sorted-key JSON), that both
+hashes match and that `aud` and `sub` name the screening's organization and
+id. `verify-archive` does this when given the JSON file. The printed report
+carries `content_sha256` in its footer.
+
 ## Versions
 
 | | Manifest version 1 | Manifest version 2 |
